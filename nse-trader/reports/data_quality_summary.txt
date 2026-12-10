@@ -1,0 +1,24 @@
+NSE historical data quality summary
+
+Issue records: 1195
+Records by severity: INFO=1, WARNING=1194
+
+Issue type counts (records / total count field):
+- ADJUSTED_OHLC_CONFIGURATION: 1 / 1
+- DATE_NOT_IN_INDEX_CALENDAR: 445 / 445
+- INSUFFICIENT_HISTORY: 10 / 796
+- LARGE_CLOSE_MOVE_REVIEW: 45 / 52
+- LARGE_OPEN_GAP_REVIEW: 102 / 123
+- MISSING_INDEX_SESSION: 7 / 48
+- WIDE_INTRADAY_RANGE_REVIEW: 98 / 122
+- ZERO_VOLUME_REVIEW: 487 / 1092
+
+Most repeated stock/index date mismatch: 2026-01-15 in 445 stock files; 444 stock files also show zero volume that day.
+
+Interpretation and limitations:
+- Missing sessions are measured against dates present in local NIFTY50.csv, within each stock's observed history.
+- NIFTY50 is a proxy calendar, not an authoritative NSE holiday or security-specific trading calendar.
+- Large moves, zero-volume rows, and wide ranges are review flags; they may be legitimate events or data artifacts.
+- The CSV count field is an issue count; for insufficient history it is sessions short of the 252-session threshold.
+- Both maintained download scripts use yfinance auto_adjust=True, but the CSVs do not record adjustment provenance.
+- No historical source CSV was modified. This report only writes the requested report files.

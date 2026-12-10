@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "volume_breakout_research",
+  "version": "1.0.0",
+  "minimum_valid_observations": 252,
+  "zero_volume_policy": "reject",
+  "evaluation": {"mode": "completed_session"},
+  "conditions": {
+    "all": [
+      {"id": "trend_ema20_above_ema50", "op": "gt", "left": {"field": "EMA20"}, "right": {"field": "EMA50"}},
+      {"id": "close_above_ema20", "op": "gt", "left": {"field": "Close"}, "right": {"field": "EMA20"}},
+      {"id": "close_above_previous_20_high", "op": "gt", "left": {"field": "Close"}, "right": {"rolling": "max", "field": "High", "window": 20, "offset": 1}},
+      {"id": "rsi_above_55", "op": "gt", "left": {"field": "RSI14"}, "right": 55},
+      {"id": "macd_above_signal", "op": "gt", "left": {"field": "MACD"}, "right": {"field": "MACD_SIGNAL"}},
+      {"id": "relative_volume_above_1_5", "op": "gt", "left": {"field": "RELATIVE_VOLUME"}, "right": 1.5}
+    ]
+  }
+}

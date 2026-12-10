@@ -1,0 +1,13 @@
+NSE normalized dataset summary
+
+Generated from local source files; no downloads performed.
+Calendar sessions: 1239 (2021-12-06 to 2026-12-04)
+Special sessions documented: 8
+Normalized history files: 496
+Source rows excluded for 2026-01-15 NSE holiday: 445
+Zero-volume rows retained and flagged: 647
+Symbols with at least 252 valid price observations: 485
+Symbols requiring significant-gap review (>4 missing calendar sessions): AEGISLOG.NS, FORCEMOT.NS, PVRINOX.NS, RRKABEL.NS
+Missing dates remain absent; no OHLCV forward filling or synthetic rows.
+Prices pass through unchanged. yfinance auto_adjust provenance cannot be independently verified.
+See normalized_data_validation.csv for per-symbol gaps and validity counts.
