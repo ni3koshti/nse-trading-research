@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from indicators import INDICATOR_SPECS
+
 
 class ScanConfigError(ValueError):
     pass
@@ -14,9 +16,9 @@ class ScanConfigError(ValueError):
 
 ROOT_KEYS = {"schema_version", "name", "version", "evaluation", "minimum_valid_observations",
              "zero_volume_policy", "conditions"}
-OPS = {"gt", "gte", "lt", "lte", "eq", "ne", "crosses_above", "crosses_below"}
-FIELDS = {"Open", "High", "Low", "Close", "Volume", "EMA20", "EMA50",
-          "RSI14", "MACD", "MACD_SIGNAL", "RELATIVE_VOLUME", "ATR14"}
+OPS = {"gt", "gte", "lt", "lte", "eq", "ne", "between", "outside",
+       "crosses_above", "crosses_below"}
+FIELDS = {"Open", "High", "Low", "Close", "Volume", *INDICATOR_SPECS}
 ROLLING_FIELDS = {"Open", "High", "Low", "Close", "Volume"}
 MAX_CONDITION_DEPTH = 8
 MAX_CONDITION_COUNT = 100
@@ -52,6 +54,30 @@ def validate_operand(value: Any, where: str = "operand") -> dict:
     if "literal" in value:
         _exact_keys(value, {"literal"}, set(), where)
         return {"literal": _number(value["literal"], f"{where}.literal")}
+    if "pct_change" in value:
+        _exact_keys(value, {"pct_change"}, set(), where)
+        change = value["pct_change"]
+        if not isinstance(change, dict):
+            raise ScanConfigError(f"{where}.pct_change must be an object")
+        _exact_keys(change, {"field", "period"}, set(), f"{where}.pct_change")
+        field, period = change["field"], change["period"]
+        if not isinstance(field, str) or field not in FIELDS:
+            raise ScanConfigError(f"{where}.pct_change.field: unsupported field {field!r}")
+        if not isinstance(period, int) or isinstance(period, bool) or not 1 <= period <= MAX_OFFSET:
+            raise ScanConfigError(f"{where}.pct_change.period must be an integer from 1 to {MAX_OFFSET}")
+        return {"pct_change": {"field": field, "period": period}}
+    if "pct_distance" in value:
+        _exact_keys(value, {"pct_distance"}, set(), where)
+        distance = value["pct_distance"]
+        if not isinstance(distance, dict):
+            raise ScanConfigError(f"{where}.pct_distance must be an object")
+        _exact_keys(distance, {"field", "reference"}, set(), f"{where}.pct_distance")
+        for key in ("field", "reference"):
+            field = distance[key]
+            if not isinstance(field, str) or field not in FIELDS:
+                raise ScanConfigError(f"{where}.pct_distance.{key}: unsupported field {field!r}")
+        return {"pct_distance": {"field": distance["field"],
+                                 "reference": distance["reference"]}}
     if "field" in value:
         if "rolling" in value:
             _exact_keys(value, {"rolling", "field", "window"}, {"offset"}, where)
@@ -92,23 +118,49 @@ def validate_condition(node: Any, path: str = "conditions", *, depth: int = 1,
         return {groups[0]: [validate_condition(child, f"{path}.{groups[0]}[{i}]",
                                                depth=depth + 1, count=count, ids=ids)
                             for i, child in enumerate(children)]}
+    if "not" in node:
+        _exact_keys(node, {"not"}, set(), path)
+        return {"not": validate_condition(node["not"], f"{path}.not",
+                                           depth=depth + 1, count=count, ids=ids)}
     count[0] += 1
     if count[0] > MAX_CONDITION_COUNT:
         raise ScanConfigError(f"{path}: condition count exceeds {MAX_CONDITION_COUNT}")
-    _exact_keys(node, {"id", "op", "left", "right"}, set(), path)
-    if not isinstance(node["id"], str) or not node["id"].strip():
-        raise ScanConfigError(f"{path}.id must be a non-empty string")
+    if "op" not in node:
+        _exact_keys(node, {"id", "op", "left", "right"}, set(), path)
     if not isinstance(node["op"], str) or node["op"] not in OPS:
         raise ScanConfigError(f"{path}.op is unsupported")
+    cross = node["op"] in {"crosses_above", "crosses_below"}
+    _exact_keys(node, {"id", "op", "left", "right"}, {"lookback"} if cross else set(), path)
+    if not isinstance(node["id"], str) or not node["id"].strip():
+        raise ScanConfigError(f"{path}.id must be a non-empty string")
     if node["id"] in ids:
         raise ScanConfigError(f"{path}.id must be unique: {node['id']!r}")
     ids.add(node["id"])
     left = validate_operand(node["left"], f"{path}.left")
-    right = validate_operand(node["right"], f"{path}.right")
-    if node["op"] in {"crosses_above", "crosses_below"} and (
-            "literal" in left or "literal" in right):
+    if node["op"] in {"between", "outside"}:
+        bounds = node["right"]
+        if not isinstance(bounds, dict):
+            raise ScanConfigError(f"{path}.right must contain a two-operand range")
+        _exact_keys(bounds, {"range"}, set(), f"{path}.right")
+        if not isinstance(bounds["range"], list) or len(bounds["range"]) != 2:
+            raise ScanConfigError(f"{path}.right.range must contain [lower, upper]")
+        lower = validate_operand(bounds["range"][0], f"{path}.right.range[0]")
+        upper = validate_operand(bounds["range"][1], f"{path}.right.range[1]")
+        if ("literal" in lower and "literal" in upper and
+                lower["literal"] > upper["literal"]):
+            raise ScanConfigError(f"{path}.right.range lower bound exceeds upper bound")
+        right = {"range": [lower, upper]}
+    else:
+        right = validate_operand(node["right"], f"{path}.right")
+    if cross and ("literal" in left or "literal" in right):
         raise ScanConfigError(f"{path}: crossovers require two time-varying operands")
-    return {"id": node["id"], "op": node["op"], "left": left, "right": right}
+    result = {"id": node["id"], "op": node["op"], "left": left, "right": right}
+    if cross and "lookback" in node:
+        lookback = node["lookback"]
+        if not isinstance(lookback, int) or isinstance(lookback, bool) or not 1 <= lookback <= MAX_OFFSET:
+            raise ScanConfigError(f"{path}.lookback must be an integer from 1 to {MAX_OFFSET}")
+        result["lookback"] = lookback
+    return result
 
 
 def validate_profile(profile: Any) -> dict:
@@ -158,10 +210,27 @@ def validate_profile(profile: Any) -> dict:
 def _uses_volume(node: dict) -> bool:
     if "all" in node or "any" in node:
         return any(_uses_volume(child) for child in node.get("all", node.get("any", [])))
+    if "not" in node:
+        return _uses_volume(node["not"])
     for operand in (node["left"], node["right"]):
-        if operand.get("field") in {"Volume", "RELATIVE_VOLUME"}:
+        if any(field == "Volume" or INDICATOR_SPECS.get(field, {}).get("volume_required", False)
+               for field in operand_fields(operand)):
             return True
     return False
+
+
+def operand_fields(operand: dict) -> tuple[str, ...]:
+    if "field" in operand:
+        return (operand["field"],)
+    if "rolling" in operand:
+        return (operand["field"],)
+    if "pct_change" in operand:
+        return (operand["pct_change"]["field"],)
+    if "pct_distance" in operand:
+        return (operand["pct_distance"]["field"], operand["pct_distance"]["reference"])
+    if "range" in operand:
+        return tuple(field for bound in operand["range"] for field in operand_fields(bound))
+    return ()
 
 
 def _object_pairs(pairs):

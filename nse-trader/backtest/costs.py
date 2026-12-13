@@ -4,6 +4,26 @@ from __future__ import annotations
 from .config import CostConfig
 
 
+def cost_for_session(base_cost: CostConfig, session_date,
+                     effective_cost_schedules=()) -> CostConfig:
+    """Return the applicable cost configuration for an NSE session date."""
+    if not effective_cost_schedules:
+        return base_cost
+    try:
+        from datetime import date
+        session = date.fromisoformat(session_date) if isinstance(session_date, str) else session_date
+    except (TypeError, ValueError):
+        return base_cost
+    matching = None
+    for schedule in effective_cost_schedules:
+        start = date.fromisoformat(schedule.effective_from)
+        end = date.fromisoformat(schedule.effective_to) if schedule.effective_to else None
+        if start <= session and (end is None or session <= end):
+            if matching is None or start > date.fromisoformat(matching.effective_from):
+                matching = schedule
+    return matching.cost if matching is not None else base_cost
+
+
 def slippage_adjusted_price(reference_price: float, side: str, bps_per_side: float) -> float:
     """Buy fills are worsened up; sell fills are worsened down."""
     if side not in {"buy", "sell"}:

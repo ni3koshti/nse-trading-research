@@ -1,0 +1,11 @@
+# NSE Fundamental-First Swing Trading Platform V1.0 dependencies
+pandas>=2.0.0
+numpy>=1.25.0
+requests>=2.27.0
+yfinance>=0.2.40
+matplotlib>=3.8.0
+streamlit>=1.50.0
+plotly>=6.0.0
+pytest>=8.0.0
+# Ed25519 trust/signing support (also pinned in paper_trading/requirements-trust.txt)
+cryptography==51.0.1

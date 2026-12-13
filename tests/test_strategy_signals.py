@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 NSE_DIR = Path(__file__).resolve().parents[1] / "nse-trader"
 if str(NSE_DIR) not in sys.path:
     sys.path.insert(0, str(NSE_DIR))
 from strategies.breakout import signals_from_frame as breakout_signals
-from strategies.common import DEFAULT_CONFIG, StrategyConfig, add_indicators, add_nifty_filter
+from strategies.common import (DEFAULT_CONFIG, StrategyConfig, add_indicators,
+                               add_nifty_filter, format_signals)
 from strategies.pullback import signals_from_frame as pullback_signals
+from strategy_scanner import scan
 
 
 def prepared_row(**overrides):
@@ -84,6 +88,76 @@ class StrategySignalTests(unittest.TestCase):
                                "valid_session_count": range(1, 61)})
         result = add_nifty_filter(stock, market, DEFAULT_CONFIG)
         self.assertFalse(result.iloc[0].NIFTY_BULLISH)
+
+    def test_nonfinite_required_indicators_cannot_qualify_signals(self):
+        for field in ("RELATIVE_VOLUME", "RSI14", "EMA20", "MACD_SIGNAL", "ATR14"):
+            for value in (np.nan, np.inf, -np.inf):
+                with self.subTest(field=field, value=value):
+                    frame = prepared_row(**{field: value})
+                    self.assertTrue(breakout_signals(frame, "TEST.NS").empty)
+                    self.assertTrue(pullback_signals(frame, "TEST.NS").empty)
+
+    def test_nonfinite_price_and_nonpositive_atr_are_rejected(self):
+        self.assertTrue(breakout_signals(prepared_row(Close=np.inf), "TEST.NS").empty)
+        self.assertTrue(pullback_signals(prepared_row(ATR14=0.0), "TEST.NS").empty)
+        self.assertTrue(breakout_signals(prepared_row(ATR14=-1.0), "TEST.NS").empty)
+        self.assertTrue(breakout_signals(prepared_row(High=100.0), "TEST.NS").empty)
+
+    def test_historical_relative_volume_infinity_requires_explicit_opt_in(self):
+        frame = prepared_row(RELATIVE_VOLUME=np.inf, AVG_VOLUME_PREVIOUS=0.0)
+        self.assertTrue(breakout_signals(frame, "TEST.NS").empty)
+        historical = breakout_signals(
+            frame, "TEST.NS", historical_compatibility=True)
+        self.assertEqual(len(historical), 1)
+        self.assertTrue(np.isinf(historical.iloc[0].relative_volume))
+        invalid_denominator = prepared_row(
+            RELATIVE_VOLUME=np.inf, AVG_VOLUME_PREVIOUS=10.0)
+        self.assertTrue(breakout_signals(
+            invalid_denominator, "TEST.NS",
+            historical_compatibility=True).empty)
+
+    def test_signal_formatter_suppresses_nonfinite_csv_values(self):
+        frame = prepared_row(RELATIVE_VOLUME=np.inf)
+        result = format_signals(
+            frame, "TEST.NS", "BREAKOUT", pd.Series([True]), historical_compatibility=False)
+        self.assertTrue(result.empty)
+
+    def test_scanner_writes_only_finite_signal_csv_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            processed = root / "processed"
+            reports = root / "reports"
+            processed.mkdir()
+            closes = np.arange(100.0, 370.0)
+            closes[-1] = closes[-2] + 10.0
+            dates = pd.bdate_range("2024-01-02", periods=len(closes))
+            history = pd.DataFrame({
+                "Date": dates,
+                "Open": closes,
+                "High": closes + 1.0,
+                "Low": closes - 1.0,
+                "Close": closes,
+                "Volume": [1000.0] * (len(closes) - 1) + [2000.0],
+                "valid_price_observation": True,
+                "valid_session_count": np.arange(1, len(closes) + 1),
+            })
+            history.to_csv(processed / "NIFTY50.csv", index=False)
+            history.to_csv(processed / "TEST.NS.csv", index=False)
+
+            breakout, pullback = scan(
+                processed, reports, completed_through=dates[-1])
+
+            self.assertFalse(breakout.empty)
+            self.assertTrue(pullback.empty)
+            for name in ("breakout_signals.csv", "pullback_signals.csv"):
+                content = (reports / name).read_text(encoding="utf-8")
+                self.assertNotIn("NaN", content)
+                self.assertNotIn("Infinity", content)
+                saved = pd.read_csv(reports / name)
+                for field in ("entry_reference_price", "ATR14", "RSI14", "EMA20",
+                              "EMA50", "MACD", "relative_volume"):
+                    if field in saved:
+                        self.assertTrue(np.isfinite(saved[field].to_numpy(dtype=float)).all())
 
 
 if __name__ == "__main__":

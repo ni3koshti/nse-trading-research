@@ -9,6 +9,12 @@ from pathlib import Path
 
 import pandas as pd
 
+from nse_calendar import (
+    CALENDAR_VERSION,
+    CalendarValidationError,
+    migrate_legacy_calendar,
+)
+
 REQUIRED_COLUMNS = {"Date", "Open", "High", "Low", "Close", "Volume",
                     "valid_price_observation"}
 PRICE_COLUMNS = ("Open", "High", "Low", "Close")
@@ -34,6 +40,8 @@ class SessionCalendar:
     sha256: str
     source_file: str
     status: str = "EXPLICIT_HASH_BOUND_SEQUENCE_SOURCE_UNAUTHENTICATED"
+    version: str = "LEGACY"
+    records: tuple = ()
 
 
 @dataclass
@@ -73,6 +81,21 @@ def load_calendar(path: str | Path | None, expected_sha256: str | None) -> Sessi
     if actual != expected_sha256.lower():
         raise ValueError("Session calendar SHA-256 does not match supplied expected hash")
     frame = pd.read_csv(path, dtype=str)
+    if "trading_date" in frame.columns:
+        try:
+            from nse_calendar import load_versioned_calendar
+            records = load_versioned_calendar(path)
+        except CalendarValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        dates = tuple(pd.Timestamp(record.trading_date) for record in records)
+        return SessionCalendar(
+            dates,
+            actual,
+            path.name,
+            "VERSIONED_HASH_BOUND_SOURCE_UNAUTHENTICATED",
+            records[0].calendar_version if records else CALENDAR_VERSION,
+            tuple(records),
+        )
     if "Date" not in frame.columns or frame.empty:
         raise ValueError("Session calendar must contain a non-empty Date column")
     dates: list[pd.Timestamp] = []
@@ -85,7 +108,24 @@ def load_calendar(path: str | Path | None, expected_sha256: str | None) -> Sessi
             raise ValueError(f"Malformed calendar date at row {row_no}") from None
     if len(dates) != len(set(dates)) or dates != sorted(dates):
         raise ValueError("Session calendar dates must be unique and chronologically sorted")
-    return SessionCalendar(tuple(dates), actual, path.name)
+    legacy_frame = pd.DataFrame({
+        "Date": frame["Date"],
+        "session_type": frame.get("session_type", "regular_or_index_baseline"),
+        "is_special_session": frame.get("is_special_session", False),
+        "source": frame.get("source", "NIFTY50.csv date baseline"),
+    })
+    try:
+        records = migrate_legacy_calendar(legacy_frame)
+    except CalendarValidationError as exc:
+        raise ValueError(str(exc)) from exc
+    return SessionCalendar(
+        tuple(dates),
+        actual,
+        path.name,
+        "LEGACY_HASH_BOUND_SEQUENCE_SOURCE_UNAUTHENTICATED",
+        records[0].calendar_version if records else "LEGACY",
+        tuple(records),
+    )
 
 
 def _truth(value: object) -> bool:

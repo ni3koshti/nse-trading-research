@@ -10,16 +10,18 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from indicators import INDICATOR_SPECS
+
 from . import __version__
 from .compiler import compile_conditions
-from .config import load_profile
+from .config import load_profile, operand_fields
 from .market_data import (SessionCalendar, SymbolHistory, canonical_symbol,
                           load_calendar, load_symbol_history, sha256_file)
 
 NSE_DIR = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = Path(__file__).resolve().parent
 STRATEGY_COMMON = NSE_DIR / "strategies" / "common.py"
-SESSION_INDICATOR_VERSION = "strategies.common.add_indicators;calendar-aligned-v2"
+SESSION_INDICATOR_VERSION = "indicators.calculate_indicators;calendar-aligned-v4;expressions-v2"
 
 
 def _canonical_hash(value: Any) -> str:
@@ -36,31 +38,110 @@ def _safe_value(value: Any) -> float | None:
     return number if np.isfinite(number) else None
 
 
-def _operand_series(operand: dict, frame: pd.DataFrame) -> pd.Series | float:
+def _operand_series(operand: dict, frame: pd.DataFrame,
+                    cache: dict[str, pd.Series | float] | None = None) -> pd.Series | float:
+    if cache is None:
+        cache = {}
+    key = json.dumps(operand, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if key in cache:
+        return cache[key]
     if "literal" in operand:
-        return float(operand["literal"])
-    if "field" in operand:
-        return frame[operand["field"]].shift(operand["offset"])
-    series = frame[operand["field"]].shift(operand["offset"])
-    rolling = series.rolling(operand["window"], min_periods=operand["window"])
-    return rolling.max() if operand["rolling"] == "max" else rolling.min()
+        result: pd.Series | float = float(operand["literal"])
+    elif "field" in operand:
+        result = frame[operand["field"]].shift(operand["offset"])
+    elif "rolling" in operand:
+        series = frame[operand["field"]].shift(operand["offset"])
+        rolling = series.rolling(operand["window"], min_periods=operand["window"])
+        result = rolling.max() if operand["rolling"] == "max" else rolling.min()
+    elif "pct_change" in operand:
+        spec = operand["pct_change"]
+        series = frame[spec["field"]]
+        current = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+        previous = pd.to_numeric(series.shift(spec["period"]), errors="coerce").to_numpy(dtype=float)
+        values = np.full(len(frame), np.nan, dtype=float)
+        valid = np.isfinite(current) & np.isfinite(previous) & (previous != 0)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            np.divide(current, previous, out=values, where=valid)
+            values = (values - 1.0) * 100.0
+        values[~np.isfinite(values)] = np.nan
+        result = pd.Series(values, index=frame.index)
+    elif "pct_distance" in operand:
+        spec = operand["pct_distance"]
+        value = pd.to_numeric(frame[spec["field"]], errors="coerce").to_numpy(dtype=float)
+        reference = pd.to_numeric(frame[spec["reference"]], errors="coerce").to_numpy(dtype=float)
+        values = np.full(len(frame), np.nan, dtype=float)
+        valid = np.isfinite(value) & np.isfinite(reference) & (reference != 0)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            np.divide(value - reference, reference, out=values, where=valid)
+            values *= 100.0
+        values[~np.isfinite(values)] = np.nan
+        result = pd.Series(values, index=frame.index)
+    else:
+        raise ValueError(f"Unsupported compiled operand: {operand!r}")
+    cache[key] = result
+    return result
 
 
 def _item(value: pd.Series | float, index: int) -> float | None:
     return _safe_value(value.iloc[index] if isinstance(value, pd.Series) else value)
 
 
-def _leaf_result(node: dict, frame: pd.DataFrame, index: int) -> tuple[str, dict]:
-    left, right = _operand_series(node["left"], frame), _operand_series(node["right"], frame)
-    lv, rv = _item(left, index), _item(right, index)
-    previous_left = _item(left, index - 1) if index > 0 and isinstance(left, pd.Series) else None
-    previous_right = _item(right, index - 1) if index > 0 and isinstance(right, pd.Series) else None
+def _leaf_result(node: dict, frame: pd.DataFrame, index: int,
+                 cache: dict[str, pd.Series | float] | None = None) -> tuple[str, dict]:
+    left = _operand_series(node["left"], frame, cache)
     op = node["op"]
+    if op in {"between", "outside"}:
+        lv = _item(left, index)
+        lower = _operand_series(node["right"]["range"][0], frame, cache)
+        upper = _operand_series(node["right"]["range"][1], frame, cache)
+        lower_value, upper_value = _item(lower, index), _item(upper, index)
+        right_value = ([lower_value, upper_value]
+                       if lower_value is not None and upper_value is not None else None)
+        rv = None
+        right = None
+    else:
+        right = _operand_series(node["right"], frame, cache)
+        lv, rv = _item(left, index), _item(right, index)
+        lower_value = upper_value = None
+    previous_left = _item(left, index - 1) if index > 0 and isinstance(left, pd.Series) else None
+    previous_right = (_item(right, index - 1)
+                      if index > 0 and op not in {"between", "outside"} and
+                      isinstance(right, pd.Series) else None)
     requires_previous = op in {"crosses_above", "crosses_below"}
-    if lv is None or rv is None or (requires_previous and
-            (previous_left is None or previous_right is None)):
-        state = "UNKNOWN_DATA"
-        reason = "MISSING_OR_WARMUP_INPUT"
+    crossed_offsets = []
+    cross_unknown = False
+    if requires_previous:
+        lookback = node.get("lookback", 1)
+        first_pair = max(1, index - lookback + 1)
+        for current_index in range(first_pair, index + 1):
+            left_now, right_now = _item(left, current_index), _item(right, current_index)
+            left_before = _item(left, current_index - 1)
+            right_before = _item(right, current_index - 1)
+            if None in (left_now, right_now, left_before, right_before):
+                cross_unknown = True
+                continue
+            crossed = ((left_before <= right_before and left_now > right_now)
+                       if op == "crosses_above" else
+                       (left_before >= right_before and left_now < right_now))
+            if crossed:
+                crossed_offsets.append(index - current_index)
+        if crossed_offsets:
+            state, reason = "PASS", None
+        elif cross_unknown or first_pair > index:
+            state, reason = "UNKNOWN_DATA", "MISSING_OR_WARMUP_INPUT"
+        else:
+            state, reason = "FAIL", None
+    elif op in {"between", "outside"}:
+        if lv is None or lower_value is None or upper_value is None:
+            state, reason = "UNKNOWN_DATA", "MISSING_OR_WARMUP_INPUT"
+        elif lower_value > upper_value:
+            state, reason = "UNKNOWN_DATA", "INVALID_RANGE_BOUND_ORDER"
+        else:
+            passed = (lower_value <= lv <= upper_value if op == "between"
+                      else lv < lower_value or lv > upper_value)
+            state, reason = ("PASS", None) if passed else ("FAIL", None)
+    elif lv is None or rv is None:
+        state, reason = "UNKNOWN_DATA", "MISSING_OR_WARMUP_INPUT"
     else:
         if op == "gt": passed = lv > rv
         elif op == "gte": passed = lv >= rv
@@ -68,24 +149,34 @@ def _leaf_result(node: dict, frame: pd.DataFrame, index: int) -> tuple[str, dict
         elif op == "lte": passed = lv <= rv
         elif op == "eq": passed = lv == rv
         elif op == "ne": passed = lv != rv
-        elif op == "crosses_above": passed = previous_left <= previous_right and lv > rv
-        elif op == "crosses_below": passed = previous_left >= previous_right and lv < rv
         else:
             raise ValueError(f"Unsupported compiled operation: {op}")
         state, reason = ("PASS", None) if passed else ("FAIL", None)
-    return state, {"id": node["id"], "op": op, "status": state,
-                   "left": node["left"], "right": node["right"],
-                   "left_value": lv, "right_value": rv,
-                   "previous_left_value": previous_left,
-                   "previous_right_value": previous_right, "reason": reason}
+    detail = {"id": node["id"], "op": op, "status": state,
+              "left": node["left"], "right": node["right"],
+              "left_value": lv,
+              "right_value": right_value if op in {"between", "outside"} else rv,
+              "previous_left_value": previous_left,
+              "previous_right_value": previous_right, "reason": reason}
+    if requires_previous and node.get("lookback", 1) > 1:
+        detail["lookback"] = node["lookback"]
+        detail["crossed_session_offsets"] = crossed_offsets
+    return state, detail
 
 
-def _condition_result(node: dict, frame: pd.DataFrame, index: int) -> tuple[str, list[dict]]:
+def _condition_result(node: dict, frame: pd.DataFrame, index: int,
+                      cache: dict[str, pd.Series | float] | None = None) -> tuple[str, list[dict]]:
+    if cache is None:
+        cache = {}
+    if "not" in node:
+        child_state, child_details = _condition_result(node["not"], frame, index, cache)
+        state = {"PASS": "FAIL", "FAIL": "PASS", "UNKNOWN_DATA": "UNKNOWN_DATA"}[child_state]
+        return state, [{"group": "not", "status": state}, *child_details]
     if "all" not in node and "any" not in node:
-        state, detail = _leaf_result(node, frame, index)
+        state, detail = _leaf_result(node, frame, index, cache)
         return state, [detail]
     key = "all" if "all" in node else "any"
-    evaluated = [_condition_result(child, frame, index) for child in node[key]]
+    evaluated = [_condition_result(child, frame, index, cache) for child in node[key]]
     states = [state for state, _ in evaluated]
     if key == "all":
         state = "FAIL" if "FAIL" in states else ("UNKNOWN_DATA" if "UNKNOWN_DATA" in states else "PASS")
@@ -105,6 +196,9 @@ def _not_evaluated_details(node: dict) -> list[dict]:
         for child in node[key]:
             details.extend(_not_evaluated_details(child))
         return details
+    if "not" in node:
+        return [{"group": "not", "status": "UNKNOWN_DATA"},
+                *_not_evaluated_details(node["not"])]
     return [{"id": node["id"], "op": node["op"], "status": "UNKNOWN_DATA",
              "left": node["left"], "right": node["right"], "left_value": None,
              "right_value": None, "previous_left_value": None,
@@ -117,36 +211,56 @@ def _operand_warmup(operand: dict) -> int:
         return 1
     if "rolling" in operand:
         return operand["window"] + offset
-    field = operand["field"]
-    warmups = {"EMA20": 20, "EMA50": 50, "RSI14": 15, "MACD": 34,
-               "MACD_SIGNAL": 34, "RELATIVE_VOLUME": 21, "ATR14": 14}
-    return warmups.get(field, 1) + offset
+    if "pct_change" in operand:
+        field = operand["pct_change"]["field"]
+        spec = INDICATOR_SPECS.get(field)
+        return (spec["warmup"] if spec else 1) + operand["pct_change"]["period"]
+    if "pct_distance" in operand:
+        fields = operand["pct_distance"]
+        return max((INDICATOR_SPECS.get(field, {}).get("warmup", 1)
+                    for field in (fields["field"], fields["reference"])), default=1)
+    spec = INDICATOR_SPECS.get(operand["field"])
+    return (spec["warmup"] if spec else 1) + offset
 
 
 def _required_warmup(node: dict) -> int:
+    if "not" in node:
+        return _required_warmup(node["not"])
     if "all" in node or "any" in node:
         return max((_required_warmup(child) for child in node.get("all", node.get("any", []))), default=1)
-    extra = 1 if node["op"] in {"crosses_above", "crosses_below"} else 0
-    return max(_operand_warmup(node["left"]), _operand_warmup(node["right"])) + extra
+    right_operands = (node["right"]["range"] if node["op"] in {"between", "outside"}
+                      else [node["right"]])
+    extra = node.get("lookback", 1) if node["op"] in {"crosses_above", "crosses_below"} else 0
+    return max(_operand_warmup(node["left"]),
+               *(_operand_warmup(operand) for operand in right_operands)) + extra
 
 
 def _requires_session_sequence(node: dict) -> bool:
+    if "not" in node:
+        return _requires_session_sequence(node["not"])
     if "all" in node or "any" in node:
         return any(_requires_session_sequence(child) for child in node.get("all", node.get("any", [])))
     if node["op"] in {"crosses_above", "crosses_below"}:
         return True
-    session_based_fields = {"EMA20", "EMA50", "RSI14", "MACD", "MACD_SIGNAL",
-                            "RELATIVE_VOLUME", "ATR14"}
+    operands = (node["left"], *(node["right"]["range"] if node["op"] in {"between", "outside"}
+                                else [node["right"]]))
     return any("rolling" in operand or operand.get("offset", 0) > 0 or
-               operand.get("field") in session_based_fields
-               for operand in (node["left"], node["right"]))
+               "pct_change" in operand or
+               any(INDICATOR_SPECS.get(field, {}).get("session_required", False)
+                   for field in operand_fields(operand))
+               for operand in operands)
 
 
 def _uses_volume(node: dict) -> bool:
+    if "not" in node:
+        return _uses_volume(node["not"])
     if "all" in node or "any" in node:
         return any(_uses_volume(child) for child in node.get("all", node.get("any", [])))
-    return any(operand.get("field") in {"Volume", "RELATIVE_VOLUME"}
-               for operand in (node["left"], node["right"]))
+    return any(operand.get("field") == "Volume" or
+               any(field == "Volume" or INDICATOR_SPECS.get(field, {}).get("volume_required", False)
+                   for field in operand_fields(operand))
+               for operand in (node["left"], *(node["right"]["range"] if node["op"] in {"between", "outside"}
+                                                else [node["right"]])))
 
 
 def _quality_reason(history: SymbolHistory | None, extra: list[str] | None = None) -> str:
@@ -211,9 +325,9 @@ def _result_row(*, symbol: str, profile: dict, cutoff: str, status: str,
             "source_file": history.source_file if history else None,
             "source_file_sha256": history.source_sha256 if history else None,
             "source_classification": "RESEARCH_SOURCE_UNVERIFIED",
-            "indicator_values": json.dumps({field: None for field in
-                ("EMA20", "EMA50", "RSI14", "MACD", "MACD_SIGNAL",
-                 "RELATIVE_VOLUME", "ATR14")}, sort_keys=True, allow_nan=False),
+            "indicator_values": json.dumps(
+                {field: None for field, spec in INDICATOR_SPECS.items() if spec["serialize"]},
+                sort_keys=True, allow_nan=False),
             "conditions": json.dumps(details or [], sort_keys=True, separators=(",", ":"), allow_nan=False)}
 
 
@@ -306,7 +420,7 @@ def run_scan(profile_path: str | Path, data_dir: str | Path, output_dir: str | P
                 status="INELIGIBLE", history=history, required=required,
                 company_name=names.get(canon), extra_reason=["ZERO_VOLUME_CUTOFF_REJECTED_BY_PROFILE"]))
             continue
-        frame = add_indicators(history.frame)
+        frame = add_indicators(history.frame, legacy_relative_volume_zero_denominator=False)
         matching = frame.index[frame.Date.eq(cutoff)] if not frame.empty else []
         if len(matching) != 1:
             rows.append(_result_row(symbol=path.stem, profile=profile, cutoff=cutoff_session,
@@ -314,15 +428,15 @@ def run_scan(profile_path: str | Path, data_dir: str | Path, output_dir: str | P
                 company_name=names.get(canon), extra_reason=["CUTOFF_SESSION_NOT_UNIQUELY_ALIGNED"]))
             continue
         index = int(matching[0])
-        condition_state, details = _condition_result(compiled, frame, index)
+        condition_state, details = _condition_result(compiled, frame, index, {})
         if condition_state == "UNKNOWN_DATA":
             status = "UNKNOWN_DATA"
         else:
             status = "MATCHED" if condition_state == "PASS" else "NOT_MATCHED"
         output = _result_row(symbol=path.stem, profile=profile, cutoff=cutoff_session,
             status=status, history=history, required=required, company_name=names.get(canon))
-        indicator_fields = ["EMA20", "EMA50", "RSI14", "MACD", "MACD_SIGNAL",
-                            "RELATIVE_VOLUME", "ATR14"]
+        indicator_fields = [field for field, spec in INDICATOR_SPECS.items()
+                            if spec["serialize"]]
         indicator_values = {field: _safe_value(frame.iloc[index][field]) for field in indicator_fields}
         output["indicator_values"] = json.dumps(indicator_values, sort_keys=True, allow_nan=False)
         output["conditions"] = json.dumps(details, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -345,6 +459,7 @@ def run_scan(profile_path: str | Path, data_dir: str | Path, output_dir: str | P
     code_paths = [PACKAGE_DIR / name for name in
                   ("__init__.py", "config.py", "compiler.py", "market_data.py", "evaluator.py", "cli.py")]
     code_paths.append(STRATEGY_COMMON)
+    code_paths.append(NSE_DIR / "indicators.py")
     module_hashes = {p.relative_to(NSE_DIR).as_posix(): sha256_file(p) for p in code_paths}
     manifest = {"scanner_version": __version__, "profile": profile["name"],
         "profile_version": profile["version"], "configuration_sha256": config_sha,

@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from pathlib import Path
 
 import pandas as pd
+
+from nse_calendar import migrate_legacy_calendar, serialize_calendar
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -98,7 +101,10 @@ def normalize_file(path, calendar_dates, special_dates):
         if parsed_date and not in_calendar: flags.append("DATE_NOT_IN_VERIFIED_CALENDAR")
         values = (open_, high, low, close, volume)
         if any(pd.isna(v) for v in values): flags.append("MISSING_OHLCV")
-        price_ready = all(pd.notna(v) for v in (open_, high, low, close))
+        finite = all(pd.notna(v) and math.isfinite(float(v)) for v in values)
+        if all(pd.notna(v) for v in values) and not finite: flags.append("NONFINITE_OHLCV")
+        price_ready = all(pd.notna(v) and math.isfinite(float(v))
+                          for v in (open_, high, low, close))
         if price_ready and any(v <= 0 for v in (open_, high, low, close)): flags.append("NONPOSITIVE_PRICE")
         if price_ready and (high < max(open_, close) or low > min(open_, close) or high < low):
             flags.append("INVALID_OHLC_RELATIONSHIP")
@@ -109,7 +115,7 @@ def normalize_file(path, calendar_dates, special_dates):
             gap = close / previous_close - 1
             if abs(gap) >= 0.20: flags.append("LARGE_CLOSE_MOVE_REVIEW")
         valid = (in_calendar and date not in duplicate_dates and
-                 all(pd.notna(v) for v in values) and all(v > 0 for v in (open_, high, low, close)) and
+                 finite and all(v > 0 for v in (open_, high, low, close)) and
                  high >= max(open_, close) and low <= min(open_, close) and high >= low and
                  volume >= 0)
         # Advance gap baseline only with a valid observation; no repairs or fills.
@@ -141,6 +147,10 @@ def run_normalization(history_dir=HISTORY_DIR, universe_file=UNIVERSE_FILE,
     report_dir.mkdir(parents=True, exist_ok=True)
     calendar = build_calendar(index_file)
     calendar.to_csv(output_dir / "nse_trading_calendar.csv", index=False)
+    versioned_records = migrate_legacy_calendar(calendar)
+    (output_dir / "nse_trading_calendar_v1.csv").write_text(
+        serialize_calendar(versioned_records), encoding="utf-8"
+    )
     cal_dates = set(pd.to_datetime(calendar.Date))
     special_dates = {pd.Timestamp(d): info[0] for d, info in SPECIAL_SESSIONS.items()}
     universe = pd.read_csv(universe_file)

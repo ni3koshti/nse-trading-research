@@ -66,6 +66,16 @@ class DataQuality(unittest.TestCase):
         self.assertIn("NEGATIVE_VOLUME", issues)
         self.assertIn("ZERO_VOLUME_REVIEW", issues)
 
+    def test_reports_nonfinite_ohlcv_values(self):
+        df = pd.read_csv(self.stock)
+        df.loc[0, "Close"] = float("inf")
+        df["Volume"] = df["Volume"].astype(float)
+        df.loc[1, "Volume"] = float("-inf")
+        self._write(self.stock, df)
+        issues, _ = self.issues()
+        self.assertIn("NONFINITE_OHLCV", issues)
+        self.assertEqual(issues["NONFINITE_OHLCV"]["count"], 2)
+
     def test_reports_large_movements_and_insufficient_history(self):
         df = pd.read_csv(self.stock)
         df.loc[1, ["Open", "High", "Low", "Close"]] = [140, 150, 130, 145]

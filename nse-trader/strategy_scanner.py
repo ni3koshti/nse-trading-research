@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from strategies.breakout import signals_from_frame as breakout_signals
@@ -17,7 +18,9 @@ REPORT_DIR = BASE_DIR / "reports"
 
 
 def scan(processed_dir=PROCESSED_DIR, report_dir=REPORT_DIR,
-         config: StrategyConfig = DEFAULT_CONFIG, completed_through=None):
+         config: StrategyConfig = DEFAULT_CONFIG, completed_through=None, *,
+         historical_compatibility: bool = False):
+    """Scan valid signals; historical compatibility is in-memory only and never writes reports."""
     processed_dir, report_dir = Path(processed_dir), Path(report_dir)
     index_path = processed_dir / "NIFTY50.csv"
     if not index_path.exists():
@@ -32,18 +35,28 @@ def scan(processed_dir=PROCESSED_DIR, report_dir=REPORT_DIR,
     for path in sorted(processed_dir.glob("*.csv")):
         if path.name in {"NIFTY50.csv", "nse_trading_calendar.csv", "excluded_observations.csv"}:
             continue
-        prepared = evaluate_symbol(path, nifty, config, completed_through=cutoff)
-        breakout = breakout_signals(prepared, path.stem, config)
-        pullback = pullback_signals(prepared, path.stem, config)
+        prepared = evaluate_symbol(
+            path, nifty, config, completed_through=cutoff,
+            legacy_relative_volume_zero_denominator=historical_compatibility)
+        breakout = breakout_signals(prepared, path.stem, config,
+                                    historical_compatibility=historical_compatibility)
+        pullback = pullback_signals(prepared, path.stem, config,
+                                    historical_compatibility=historical_compatibility)
         if not breakout.empty: breakout_frames.append(breakout)
         if not pullback.empty: pullback_frames.append(pullback)
     columns = ["date", "symbol", "entry_reference_price", "ATR14", "RSI14",
                "EMA20", "EMA50", "MACD", "relative_volume", "strategy"]
     breakout_result = pd.concat(breakout_frames, ignore_index=True) if breakout_frames else pd.DataFrame(columns=columns)
     pullback_result = pd.concat(pullback_frames, ignore_index=True) if pullback_frames else pd.DataFrame(columns=columns)
-    report_dir.mkdir(parents=True, exist_ok=True)
-    breakout_result.to_csv(report_dir / "breakout_signals.csv", index=False)
-    pullback_result.to_csv(report_dir / "pullback_signals.csv", index=False)
+    if not historical_compatibility:
+        numeric_fields = ["entry_reference_price", "ATR14", "RSI14", "EMA20", "EMA50",
+                          "MACD", "relative_volume"]
+        for name, result in (("breakout", breakout_result), ("pullback", pullback_result)):
+            if not np.isfinite(result[numeric_fields].to_numpy(dtype=float)).all():
+                raise ValueError(f"Refusing to write {name} signals with non-finite numeric values")
+        report_dir.mkdir(parents=True, exist_ok=True)
+        breakout_result.to_csv(report_dir / "breakout_signals.csv", index=False)
+        pullback_result.to_csv(report_dir / "pullback_signals.csv", index=False)
     return breakout_result, pullback_result
 
 

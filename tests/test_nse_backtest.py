@@ -5,6 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 NSE_DIR = Path(__file__).resolve().parents[1] / "nse-trader"
@@ -237,6 +238,50 @@ class NSEBacktestTests(unittest.TestCase):
         trades, _ = run([make_signal("TEST.NS", dates[0])], dates, frame, raw)
         self.assertEqual(trades.iloc[0].exit_reason, "STOP_GAP_OPEN")
         self.assertEqual(trades.iloc[0].exit_reference_price, 70)
+
+    def test_nonfinite_signal_values_are_excluded_with_explicit_reason(self):
+        dates, frame, raw = make_market()
+        for field, value in (("entry_reference_price", np.inf),
+                             ("ATR14", np.nan), ("RSI14", -np.inf),
+                             ("relative_volume", np.inf)):
+            with self.subTest(field=field):
+                signal = make_signal("TEST.NS", dates[0])
+                signal[field] = value
+                trades, _ = run([signal], dates, frame, raw)
+                self.assertEqual(trades.iloc[0].status, "EXCLUDED")
+                self.assertEqual(
+                    trades.iloc[0].exclusion_reason,
+                    f"NONFINITE_SIGNAL_FIELD:{field}",
+                )
+
+    def test_overflowed_stop_and_invalid_entry_open_are_excluded(self):
+        dates, frame, raw = make_market()
+        signal = make_signal("TEST.NS", dates[0], atr=1e308)
+        trades, _ = run([signal], dates, frame, raw)
+        self.assertEqual(trades.iloc[0].status, "EXCLUDED")
+        self.assertEqual(trades.iloc[0].exclusion_reason, "INVALID_STOP_LOSS")
+
+        dates, frame, raw = make_market()
+        raw[dates[1]]["Open"] = np.inf
+        trades, _ = run([make_signal("TEST.NS", dates[0])], dates, frame, raw)
+        self.assertEqual(trades.iloc[0].status, "EXCLUDED")
+        self.assertEqual(
+            trades.iloc[0].exclusion_reason,
+            "INVALID_OPEN_ON_IMMEDIATE_NEXT_NSE_SESSION",
+        )
+
+    def test_nonfinite_entry_fill_is_excluded(self):
+        dates, frame, raw = make_market()
+        frame.loc[1, ["Open", "High"]] = 1e308
+        raw[dates[1]]["Open"] = 1e308
+        raw[dates[1]]["High"] = 1e308
+
+        trades, _ = run(
+            [make_signal("TEST.NS", dates[0])], dates, frame, raw,
+            slippage=1e308)
+
+        self.assertEqual(trades.iloc[0].status, "EXCLUDED")
+        self.assertEqual(trades.iloc[0].exclusion_reason, "INVALID_ENTRY_FILL")
 
 
 if __name__ == "__main__":

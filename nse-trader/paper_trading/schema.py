@@ -18,6 +18,7 @@ SOURCE_NSE = "NSE"
 INSTRUMENT_STOCK = "STK"
 SESSION_IDS = frozenset({"I1", "F1", "I2", "F2"})
 PAPER_EQUITY_SERIES = frozenset({"EQ"})
+NSE_EQUITY_SERIES = frozenset({"EQ", "SM"})
 
 # Headers verified from the official NSE CSV export (spaces stripped before
 # comparison). Display-table headings are not the export schema.

@@ -25,6 +25,20 @@ class CostConfig:
 
 
 @dataclass(frozen=True)
+class EffectiveCostSchedule:
+    effective_from: str
+    cost: CostConfig
+    effective_to: str | None = None
+
+    def __post_init__(self):
+        from datetime import date
+        start = date.fromisoformat(self.effective_from)
+        end = date.fromisoformat(self.effective_to) if self.effective_to else None
+        if end is not None and end < start:
+            raise ValueError("effective_to cannot precede effective_from")
+
+
+@dataclass(frozen=True)
 class BacktestConfig:
     starting_capital: float = 1_000_000.0
     risk_per_trade: float = 0.01
@@ -35,6 +49,12 @@ class BacktestConfig:
     atr_multipliers: tuple[float, ...] = (1.5, 2.0, 2.5)
     slippage_bps_per_side: float = 5.0
     cost: CostConfig = field(default_factory=CostConfig)
+    reward_risk_multiple: float = 2.0
+    stop_method: str = "ATR"
+    effective_cost_schedules: tuple[EffectiveCostSchedule, ...] = ()
+    max_total_open_risk_pct: float = 100.0
+    max_sector_exposure_pct: float = 100.0
+    max_single_stock_allocation_pct: float = 100.0
 
     def __post_init__(self):
         if self.starting_capital <= 0:
@@ -51,6 +71,18 @@ class BacktestConfig:
             raise ValueError("technical_exit_rsi_threshold must be between 0 and 100")
         if not self.atr_multipliers or any(mult <= 0 for mult in self.atr_multipliers):
             raise ValueError("ATR multipliers must be positive")
+        if self.reward_risk_multiple <= 0:
+            raise ValueError("reward_risk_multiple must be positive")
+        if self.stop_method not in {"ATR", "SWING_LOW", "EMA20", "BREAKOUT_LEVEL"}:
+            raise ValueError("Unsupported stop_method")
+        for field_name in (
+            "max_total_open_risk_pct",
+            "max_sector_exposure_pct",
+            "max_single_stock_allocation_pct",
+        ):
+            value = getattr(self, field_name)
+            if value <= 0 or value > 100:
+                raise ValueError(f"{field_name} must be greater than 0 and at most 100")
 
 
 DEFAULT_CONFIG = BacktestConfig()

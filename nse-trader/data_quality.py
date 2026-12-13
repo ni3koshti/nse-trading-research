@@ -12,6 +12,7 @@ import csv
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -85,6 +86,11 @@ def _validate_history(path, symbol, expected_dates, rows):
         by_col = {c: int(nulls[c].sum()) for c in OHLCV if nulls[c].any()}
         _add(rows, "stock", symbol, "MISSING_OHLCV", "ERROR", int(nulls.sum().sum()),
              json.dumps(by_col, sort_keys=True))
+    nonfinite = numeric.notna() & ~np.isfinite(numeric)
+    if nonfinite.any().any():
+        by_col = {c: int(nonfinite[c].sum()) for c in OHLCV if nonfinite[c].any()}
+        _add(rows, "stock", symbol, "NONFINITE_OHLCV", "ERROR",
+             int(nonfinite.sum().sum()), json.dumps(by_col, sort_keys=True))
 
     positive_prices = numeric[["Open", "High", "Low", "Close"]]
     nonpositive = positive_prices.le(0) & positive_prices.notna()
@@ -101,7 +107,8 @@ def _validate_history(path, symbol, expected_dates, rows):
              _date_list(dates[zero_volume].dropna().unique()))
 
     o, h, l, c = (numeric[x] for x in ("Open", "High", "Low", "Close"))
-    valid_ohlc = numeric[["Open", "High", "Low", "Close"]].notna().all(axis=1)
+    valid_ohlc = (numeric[["Open", "High", "Low", "Close"]].notna().all(axis=1) &
+                  np.isfinite(numeric[["Open", "High", "Low", "Close"]]).all(axis=1))
     invalid = valid_ohlc & ((h < l) | (h < pd.concat([o, c], axis=1).max(axis=1)) |
                             (l > pd.concat([o, c], axis=1).min(axis=1)))
     if invalid.any():
@@ -169,9 +176,15 @@ def _validate_index(path, rows):
         _add(rows, "index", "NIFTY50", "MISSING_OHLCV", "ERROR", int(nulls.sum().sum()),
              json.dumps({c: int(nulls[c].sum()) for c in OHLCV if nulls[c].any()}, sort_keys=True))
     price = vals[["Open", "High", "Low", "Close"]]
-    np = price.le(0) & price.notna()
-    if np.any().any():
-        _add(rows, "index", "NIFTY50", "NONPOSITIVE_PRICE", "ERROR", int(np.sum().sum()))
+    nonpositive_prices = price.le(0) & price.notna()
+    if nonpositive_prices.any().any():
+        _add(rows, "index", "NIFTY50", "NONPOSITIVE_PRICE", "ERROR",
+             int(nonpositive_prices.sum().sum()))
+    nonfinite = vals.notna() & ~np.isfinite(vals)
+    if nonfinite.any().any():
+        by_col = {c: int(nonfinite[c].sum()) for c in OHLCV if nonfinite[c].any()}
+        _add(rows, "index", "NIFTY50", "NONFINITE_OHLCV", "ERROR",
+             int(nonfinite.sum().sum()), json.dumps(by_col, sort_keys=True))
     if (vals["Volume"] < 0).any():
         _add(rows, "index", "NIFTY50", "NEGATIVE_VOLUME", "ERROR", (vals["Volume"] < 0).sum())
     zero_volume = vals["Volume"].eq(0)
@@ -179,7 +192,7 @@ def _validate_index(path, rows):
         _add(rows, "index", "NIFTY50", "ZERO_VOLUME_REVIEW", "WARNING", zero_volume.sum(),
              _date_list(dates[zero_volume].dropna().unique()))
     o, h, l, c = (vals[x] for x in ("Open", "High", "Low", "Close"))
-    ready = price.notna().all(axis=1)
+    ready = price.notna().all(axis=1) & np.isfinite(price).all(axis=1)
     invalid = ready & ((h < l) | (h < pd.concat([o, c], axis=1).max(axis=1)) |
                        (l > pd.concat([o, c], axis=1).min(axis=1)))
     if invalid.any():

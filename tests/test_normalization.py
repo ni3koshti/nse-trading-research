@@ -99,6 +99,18 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(row[column], original[column])
     self.assertEqual(row.price_adjustment_status, "auto_adjust_requested_unverified")
 
+  def test_nonfinite_ohlcv_is_invalid_and_flagged(self):
+    source = self.tmp_path / "SAMPLE.NS.csv"
+    frame = _write_history(source, ["2025-01-30", "2025-01-31", "2025-02-03"])
+    frame.loc[1, "Close"] = float("inf")
+    frame.to_csv(source, index=False)
+    dates = set(pd.to_datetime(frame.Date))
+    normalized, _ = normalizer.normalize_file(source, dates, {})
+    invalid = normalized.loc[normalized.Date == "2025-01-31"].iloc[0]
+    self.assertFalse(invalid.valid_price_observation)
+    self.assertIn("NONFINITE_OHLCV", invalid.data_quality_flags)
+    self.assertEqual(invalid.valid_session_count, 1)
+
 
 if __name__ == "__main__":
   unittest.main()

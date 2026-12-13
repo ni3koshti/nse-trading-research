@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
-from math import floor
+from math import floor, isfinite
 
 import pandas as pd
 
 from .config import BacktestConfig
-from .costs import estimated_round_trip_loss, slippage_adjusted_price, transaction_costs
+from .costs import (cost_for_session, estimated_round_trip_loss,
+                    slippage_adjusted_price, transaction_costs)
 from .execution import check_intraday_stop, check_open_stop
 
 
@@ -16,7 +17,8 @@ TRADE_FIELDS = [
     "record_type", "status", "exclusion_reason", "trade_id", "strategy", "symbol",
     "atr_multiplier", "signal_date", "entry_date", "exit_date", "exit_reason",
     "entry_reference_price", "entry_fill_price", "exit_reference_price", "exit_fill_price",
-    "stop_price", "ATR14_signal", "RSI14_signal", "relative_volume_signal", "shares",
+    "stop_price", "target_price", "reward_risk_multiple", "stop_method",
+    "ATR14_signal", "RSI14_signal", "relative_volume_signal", "shares",
     "strategy_score", "gross_price_pnl", "realized_net_pnl", "unrealized_pnl",
     "entry_brokerage", "exit_brokerage", "brokerage_total", "transaction_costs_paid",
     "slippage_costs", "total_costs", "holding_sessions", "max_hold_delay_sessions",
@@ -43,6 +45,8 @@ def _new_record(strategy, multiplier, symbol, *, status="", reason="", signal_da
             "exit_reason": "", "entry_reference_price": float("nan"),
             "entry_fill_price": float("nan"), "exit_reference_price": float("nan"),
             "exit_fill_price": float("nan"), "stop_price": float("nan"),
+            "target_price": float("nan"), "reward_risk_multiple": float("nan"),
+            "stop_method": "",
             "ATR14_signal": float("nan"), "RSI14_signal": float("nan"),
             "relative_volume_signal": float("nan"), "shares": 0,
             "strategy_score": float("nan"), "gross_price_pnl": float("nan"),
@@ -59,11 +63,46 @@ def _new_record(strategy, multiplier, symbol, *, status="", reason="", signal_da
 def _prepare_candidates(strategy, signals, multiplier, calendar, raw_rows):
     prepared, exclusions = [], []
     for signal in signals.to_dict("records"):
-        symbol = signal["symbol"]
-        signal_date = pd.Timestamp(signal["date"]).normalize()
+        symbol = signal.get("symbol", "")
+        try:
+            signal_date = pd.Timestamp(signal["date"]).normalize()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            signal_date = pd.NaT
+        if pd.isna(signal_date):
+            record = _new_record(strategy, multiplier, symbol, status="EXCLUDED",
+                                 reason="INVALID_SIGNAL_DATE")
+            exclusions.append(record)
+            continue
         record = _new_record(strategy, multiplier, symbol, signal_date=signal_date.strftime("%Y-%m-%d"))
-        record.update({"ATR14_signal": signal["ATR14"], "RSI14_signal": signal["RSI14"],
-                       "relative_volume_signal": signal["relative_volume"]})
+        numeric_fields = ("entry_reference_price", "ATR14", "RSI14", "relative_volume")
+        numeric = {}
+        invalid_reason = None
+        for field in numeric_fields:
+            try:
+                value = float(signal[field])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                invalid_reason = f"MISSING_OR_INVALID_SIGNAL_FIELD:{field}"
+                break
+            if not isfinite(value):
+                invalid_reason = f"NONFINITE_SIGNAL_FIELD:{field}"
+                break
+            numeric[field] = value
+        if invalid_reason is None:
+            for field in ("entry_reference_price", "ATR14", "relative_volume"):
+                if numeric[field] <= 0:
+                    invalid_reason = f"NONPOSITIVE_SIGNAL_FIELD:{field}"
+                    break
+        if invalid_reason is None and not 0 <= numeric["RSI14"] <= 100:
+            invalid_reason = "OUT_OF_RANGE_SIGNAL_FIELD:RSI14"
+        if invalid_reason:
+            record.update(status="EXCLUDED", exclusion_reason=invalid_reason)
+            exclusions.append(record)
+            continue
+        signal = dict(signal)
+        signal.update(numeric)
+        record.update({"entry_reference_price": numeric["entry_reference_price"],
+                       "ATR14_signal": numeric["ATR14"], "RSI14_signal": numeric["RSI14"],
+                       "relative_volume_signal": numeric["relative_volume"]})
         if not any(d == signal_date for d in calendar):
             record.update(status="EXCLUDED", exclusion_reason="SIGNAL_DATE_NOT_IN_NSE_CALENDAR")
             exclusions.append(record)
@@ -75,9 +114,9 @@ def _prepare_candidates(strategy, signals, multiplier, calendar, raw_rows):
             continue
         try:
             signal_volume = float(signal_bar.get("Volume"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             signal_volume = float("nan")
-        if pd.isna(signal_volume) or signal_volume <= 0:
+        if not isfinite(signal_volume) or signal_volume <= 0:
             record.update(status="EXCLUDED", exclusion_reason="ZERO_OR_MISSING_VOLUME_ON_SIGNAL_SESSION")
             exclusions.append(record)
             continue
@@ -100,13 +139,13 @@ def _prepare_candidates(strategy, signals, multiplier, calendar, raw_rows):
         try:
             volume = float(raw.get("Volume"))
             open_price = float(raw.get("Open"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             volume, open_price = float("nan"), float("nan")
-        if pd.isna(volume) or volume <= 0:
+        if not isfinite(volume) or volume <= 0:
             record.update(status="EXCLUDED", exclusion_reason="ZERO_OR_MISSING_VOLUME_ON_IMMEDIATE_NEXT_NSE_SESSION")
             exclusions.append(record)
             continue
-        if pd.isna(open_price) or open_price <= 0:
+        if not isfinite(open_price) or open_price <= 0:
             record.update(status="EXCLUDED", exclusion_reason="INVALID_OPEN_ON_IMMEDIATE_NEXT_NSE_SESSION")
             exclusions.append(record)
             continue
@@ -124,7 +163,9 @@ def _prepare_candidates(strategy, signals, multiplier, calendar, raw_rows):
 
 def _affordable_risk_quantity(entry_fill, stop_price, risk_budget, cash_budget, config):
     """Largest integer quantity satisfying both cash and round-trip risk limits."""
-    if entry_fill <= 0 or stop_price <= 0 or stop_price >= entry_fill or risk_budget <= 0 or cash_budget <= 0:
+    if (not all(isfinite(value) for value in (entry_fill, stop_price, risk_budget, cash_budget)) or
+            entry_fill <= 0 or stop_price <= 0 or stop_price >= entry_fill or
+            risk_budget <= 0 or cash_budget <= 0):
         return 0, 0.0
     upper = int(cash_budget // entry_fill)
     if upper <= 0:
@@ -151,6 +192,14 @@ def _affordable_risk_quantity(entry_fill, stop_price, risk_budget, cash_budget, 
         return 0, one_share_risk
     return best, estimated_round_trip_loss(best, entry_fill, stop_price,
                                            config.slippage_bps_per_side, config.cost)
+
+
+def calculate_affordable_quantity(entry_fill, stop_price, risk_budget, cash_budget,
+                                  config: BacktestConfig) -> tuple[int, float]:
+    """Public wrapper around the existing integer quantity and risk calculation."""
+    return _affordable_risk_quantity(
+        entry_fill, stop_price, risk_budget, cash_budget, config
+    )
 
 
 def _equity_at_open(cash, positions, daily_bars):
@@ -206,7 +255,11 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
         fill = slippage_adjusted_price(reference, "sell", config.slippage_bps_per_side)
         dp_key = (symbol, session)
         include_dp = dp_key not in dp_sold_scrip_days
-        fees = transaction_costs("sell", position["shares"], fill, config.cost,
+        session_cost = cost_for_session(
+            config.cost, session.strftime("%Y-%m-%d"),
+            config.effective_cost_schedules,
+        )
+        fees = transaction_costs("sell", position["shares"], fill, session_cost,
                                  include_dp=include_dp)
         if fees["dp_charge"]:
             dp_sold_scrip_days.add(dp_key)
@@ -270,6 +323,9 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
             if gap is not None:
                 close_position(symbol, position, session, session_idx,
                                gap.exit_reference_price, gap.reason)
+            elif isfinite(position.get("target_price", float("nan"))) and open_price >= position["target_price"]:
+                close_position(symbol, position, session, session_idx,
+                               open_price, "TARGET_GAP_OPEN")
             elif position["technical_exit_pending"]:
                 position["technical_exit_delay_sessions"] = max(
                     position["technical_exit_delay_sessions"],
@@ -300,15 +356,68 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
                 record.update(status="EXCLUDED", exclusion_reason="ENTRY_BAR_NOT_EXECUTABLE")
                 continue
             raw_open = float(bar["Open"])
+            if not isfinite(raw_open) or raw_open <= 0:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_ENTRY_OPEN")
+                continue
             entry_fill = slippage_adjusted_price(raw_open, "buy", config.slippage_bps_per_side)
+            if not isfinite(entry_fill) or entry_fill <= 0:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_ENTRY_FILL")
+                continue
             atr_signal = float(signal["ATR14"])
-            stop_price = entry_fill - atr_signal * multiplier
-            if atr_signal <= 0 or stop_price <= 0:
-                record.update(status="EXCLUDED", exclusion_reason="INVALID_ATR_OR_NONPOSITIVE_STOP")
+            if not isfinite(atr_signal) or atr_signal <= 0:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_ATR14")
+                continue
+            stop_method = str(signal.get("stop_method") or config.stop_method).upper()
+            if stop_method == "ATR":
+                stop_price = entry_fill - atr_signal * multiplier
+            elif stop_method == "SWING_LOW":
+                try:
+                    stop_price = float(signal["swing_low"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    stop_price = float("nan")
+            elif stop_method == "EMA20":
+                try:
+                    stop_price = float(signal["EMA20"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    stop_price = float("nan")
+            elif stop_method == "BREAKOUT_LEVEL":
+                try:
+                    stop_price = float(signal["breakout_level"])
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    stop_price = float("nan")
+            else:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_STOP_METHOD")
+                continue
+            if not isfinite(stop_price) or stop_price <= 0 or stop_price >= entry_fill:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_STOP_LOSS")
+                continue
+            try:
+                reward_risk_multiple = float(signal.get(
+                    "reward_risk_multiple", config.reward_risk_multiple))
+            except (TypeError, ValueError, OverflowError):
+                reward_risk_multiple = float("nan")
+            if not isfinite(reward_risk_multiple) or reward_risk_multiple <= 0:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_REWARD_RISK_MULTIPLE")
+                continue
+            risk_per_share = entry_fill - stop_price
+            target_price = entry_fill + risk_per_share * reward_risk_multiple
+            if not isfinite(target_price) or target_price <= entry_fill:
+                record.update(status="EXCLUDED", exclusion_reason="INVALID_TARGET")
                 continue
             equity_open = _equity_at_open(cash, positions, daily_bars)
             risk_budget = equity_open * config.risk_per_trade
             cash_budget = max(0.0, cash - equity_open * config.cash_reserve_fraction)
+            sector = str(signal.get("sector", "") or "")
+            if sector:
+                sector_value = sum(
+                    float(position.get("position_value", 0))
+                    for position in positions.values()
+                    if position.get("sector") == sector
+                )
+                if sector_value >= equity_open * config.max_sector_exposure_pct / 100:
+                    record.update(status="EXCLUDED",
+                                  exclusion_reason="MAX_SECTOR_EXPOSURE")
+                    continue
             shares, estimated_risk = _affordable_risk_quantity(
                 entry_fill, stop_price, risk_budget, cash_budget, config)
             if shares <= 0:
@@ -318,11 +427,39 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
                 record.update(status="EXCLUDED", exclusion_reason=reason,
                               estimated_round_trip_risk=float(estimated_risk))
                 continue
-            entry_fees = transaction_costs("buy", shares, entry_fill, config.cost)
+            session_cost = cost_for_session(
+                config.cost, session.strftime("%Y-%m-%d"),
+                config.effective_cost_schedules,
+            )
+            entry_fees = transaction_costs("buy", shares, entry_fill, session_cost)
             entry_cost = entry_fees["total"]
             spend = shares * entry_fill + entry_cost
             if spend > cash_budget + 1e-6:
                 record.update(status="EXCLUDED", exclusion_reason="CASH_RESERVE_OR_AVAILABLE_CASH")
+                continue
+            if spend > equity_open * config.max_single_stock_allocation_pct / 100:
+                record.update(status="EXCLUDED",
+                              exclusion_reason="MAX_SINGLE_STOCK_ALLOCATION")
+                continue
+            if sector:
+                sector_value = sum(
+                    float(position.get("position_value", 0))
+                    for position in positions.values()
+                    if position.get("sector") == sector
+                )
+                if sector_value + spend > equity_open * config.max_sector_exposure_pct / 100:
+                    record.update(status="EXCLUDED",
+                                  exclusion_reason="MAX_SECTOR_EXPOSURE")
+                    continue
+            existing_open_risk = sum(
+                float(position.get("estimated_risk", 0))
+                for position in positions.values()
+            )
+            if existing_open_risk + estimated_risk > (
+                equity_open * config.max_total_open_risk_pct / 100
+            ):
+                record.update(status="EXCLUDED",
+                              exclusion_reason="MAX_TOTAL_OPEN_RISK")
                 continue
             cash -= spend
             trade_sequence += 1
@@ -333,6 +470,9 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
                           entry_date=session.strftime("%Y-%m-%d"),
                           entry_reference_price=float(raw_open),
                           entry_fill_price=float(entry_fill), stop_price=float(stop_price),
+                          target_price=float(target_price),
+                          reward_risk_multiple=float(reward_risk_multiple),
+                          stop_method=stop_method,
                           ATR14_signal=float(atr_signal), shares=int(shares),
                           estimated_round_trip_risk=float(estimated_risk),
                           entry_brokerage=float(entry_fees["brokerage"]),
@@ -348,7 +488,13 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
                 "entry_fill": entry_fill, "entry_fees": entry_cost,
                 "entry_brokerage": entry_fees["brokerage"],
                 "entry_slippage": shares * (entry_fill - raw_open),
-                "stop_price": stop_price, "last_mark_price": float(bar["Close"]),
+                "stop_price": stop_price, "target_price": target_price,
+                "reward_risk_multiple": reward_risk_multiple,
+                "stop_method": stop_method,
+                "estimated_risk": estimated_risk,
+                "sector": str(signal.get("sector", "")),
+                "position_value": float(spend),
+                "last_mark_price": float(bar["Close"]),
                 "technical_exit_pending": False, "technical_exit_due_index": None,
                 "technical_exit_delay_sessions": 0, "missing_stock_sessions": 0,
                 "zero_volume_sessions": 0, "expiry_pending": False,
@@ -368,6 +514,23 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
             if gap is not None:
                 close_position(symbol, position, session, session_idx,
                                gap.exit_reference_price, gap.reason)
+                continue
+            target_price = position.get("target_price")
+            if isfinite(target_price) and float(bar["Open"]) >= target_price:
+                close_position(symbol, position, session, session_idx,
+                               float(bar["Open"]), "TARGET_GAP_OPEN")
+                continue
+            low = float(bar["Low"])
+            high = float(bar["High"])
+            stop_hit = low <= position["stop_price"]
+            target_hit = isfinite(target_price) and high >= target_price
+            if stop_hit and target_hit:
+                close_position(symbol, position, session, session_idx,
+                               position["stop_price"], "STOP_TARGET_AMBIGUOUS")
+                continue
+            if target_hit:
+                close_position(symbol, position, session, session_idx,
+                               target_price, "TARGET_INTRADAY")
                 continue
             decision = check_intraday_stop(float(bar["Low"]), position["stop_price"])
             if decision is not None:
@@ -397,6 +560,12 @@ def simulate_portfolio(strategy, signals, prepared_by_symbol, raw_rows, calendar
                     position["expiry_pending"] = True
                     position["max_hold_delay_sessions"] = max(
                         position["max_hold_delay_sessions"], session_idx - position["expiry_index"])
+                continue
+            target_price = position.get("target_price")
+            if (isfinite(target_price) and float(bar["High"]) >= target_price
+                    and float(bar["Low"]) > position["stop_price"]):
+                close_position(symbol, position, session, session_idx,
+                               target_price, "TARGET_CLOSE")
                 continue
             rsi = pd.to_numeric(pd.Series([bar.get("RSI14")]), errors="coerce").iloc[0]
             ema50 = pd.to_numeric(pd.Series([bar.get("EMA50")]), errors="coerce").iloc[0]
